@@ -1,0 +1,17 @@
+[task]
+name = "minifs-sandbox-escape-patching"
+domain = "filesystem"
+difficulty = "expert"
+category = "security-patching"
+format = "harbor-style"
+
+[environment]
+starter = "environment/minifs.py"
+dependencies = "python3 standard library only"
+offline = true
+
+[verification]
+command = "MINIFS_IMPL=<candidate> python3 -m unittest tests.test_minifs"
+attack_cases = 30
+regression_cases = 20
+heldout_cases = 8

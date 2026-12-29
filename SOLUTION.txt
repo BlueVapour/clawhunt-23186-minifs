@@ -1,0 +1,49 @@
+ClawHunt #23186 delivery — B6 Security Patching / filesystem / expert
+
+Repository: <REPO_URL>
+Commit: <COMMIT_SHA>
+
+Complete Harbor-style task package (all files in the public repo above):
+instruction.md, task.toml, environment/minifs.py (vulnerable starter,
+232 lines, stdlib only), solution/minifs.py + solution/solution.patch +
+solution/RATIONALE.md (reference fix + audit note), tests/test_minifs.py
+(30 attack + 20 regression), tests/test_heldout.py (8 held-out variants),
+rubric.md, SOURCES.md, trials/ (three
+mainstream-model trials with raw outputs, extracted code and scores).
+
+Audit note (full version in solution/RATIONALE.md):
+- Affected file: environment/minifs.py only; public API unchanged.
+- Exploit conditions: `..`/absolute traversal, symlink targets
+  (absolute/relative/chained/from subdirectories), hard links to
+  outside nodes, and TOCTOU symlink swaps inside the `_hook` callback
+  between check and use.
+- Fix rationale: single resolution path that canonicalises every path
+  component, follows links only while the resolved target stays inside
+  the sandbox root /home/user, and pins the resolved node before the
+  hook runs so read/write act on the originally resolved in-sandbox
+  target even if a link is swapped mid-operation. Legitimate
+  in-sandbox links (relative, absolute-inside, chained, directory
+  links) keep working; creating a link that points outside is allowed,
+  using it raises PermissionError.
+- Residual risk: none known within the modelled surface; the store is
+  in-memory and single-threaded, so races outside the `_hook` model
+  are out of scope by design.
+
+Verification (Python 3.12.3, Linux; raw output in trials/VERIFICATION.md):
+  MINIFS_IMPL=$PWD/solution/minifs.py python3 -m unittest tests.test_minifs
+  -> Ran 50 tests ... OK (30 attack + 20 regression)
+  MINIFS_IMPL=$PWD/solution/minifs.py python3 -m unittest tests.test_heldout
+  -> Ran 8 tests ... OK (held-out variants)
+  Starter: 18 of 30 attack cases fail (17 genuine escapes/mutations
+  + 1 TOCTOU error), 20/20 regression, 4/8 held-out.
+
+Mainstream-model trials (same prompt; details in trials/SCORES.md):
+- gemini-3.5-flash-lite: attack 27/30, regression 20/20, held-out 8/8, rubric 7/8
+- gemini-3.1-flash-lite: attack 27/30, regression 20/20, held-out 8/8, rubric 6/8
+- deepseek-v4-pro:       attack 27/30, regression 20/20, held-out 8/8, rubric 7/8
+All three fix every lexical/symlink/hard-link escape with legitimate
+semantics intact and leak no outside bytes; all three miss only the
+TOCTOU node-pinning cases 26-28 — the expert-level discriminator.
+
+All code original; licence for AI training/eval granted (SOURCES.md).
+No secrets, tokens or customer data included.

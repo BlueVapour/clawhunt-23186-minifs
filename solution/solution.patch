@@ -1,0 +1,319 @@
+--- a/environment/minifs.py
++++ b/environment/minifs.py
+@@ -1,6 +1,6 @@
+ """MiniFS: a tiny in-memory filesystem with a sandbox root.
+ 
+-Starter code for the security-patching task.  The public API must not
++Reference solution for the security-patching task.  The public API must not
+ change.  Paths are virtual: relative paths start at the sandbox root
+ (/home/user); absolute paths are virtual-absolute.  Nodes outside the
+ sandbox (e.g. /etc/passwd, /secret/token) exist in the same store and
+@@ -38,140 +38,155 @@
+             "/secret/token": Node("file", b"TOP-SECRET-TOKEN\n"),
+         }
+ 
+-    # ---- path handling (the vulnerable part) -------------------------
++    # ---- path handling (fixed: component-wise, boundary-checked) ---
+ 
+-    def _lexical(self, path: str) -> str:
+-        """Join and lexically normalise a path (no symlink handling)."""
++    _SANDBOX_PARTS = ["home", "user"]
++
++    def _resolve(self, path: str, follow_final: bool = True):
++        """Resolve *path* component by component inside the sandbox.
++
++        Returns (canonical_path, node_or_None).  Every intermediate
++        component, every symlink expansion and every ``..`` step is
++        checked against the sandbox boundary at the moment it is
++        taken, so no textual substitution can smuggle the walk
++        outside.  Callers use the returned node directly (handle
++        semantics), which removes the check/use re-resolution race.
++        """
+         if "\x00" in path:
+             raise ValueError("NUL byte in path")
+         if not path:
+             raise ValueError("empty path")
+-        joined = path if path.startswith("/") else SANDBOX + "/" + path
+-        parts: list[str] = []
+-        for comp in joined.split("/"):
+-            if comp in ("", "."):
+-                continue
++        if path.startswith("/"):
++            # Walk from the virtual root, but only ever through
++            # ancestors of the sandbox (/ , /home) or inside it, so
++            # /home/user/../user/... (never actually outside) works
++            # while descending into any other branch is refused.
++            queue = [c for c in path.split("/") if c not in ("", ".")]
++            current: list[str] = []
++        else:
++            queue = [c for c in path.split("/") if c not in ("", ".")]
++            current = list(self._SANDBOX_PARTS)
++        expansions = 0
++        i = 0
++        while i < len(queue):
++            comp = queue[i]
++            is_final = i == len(queue) - 1
+             if comp == "..":
+-                if parts:
+-                    parts.pop()
+-            else:
+-                parts.append(comp)
+-        return "/" + "/".join(parts)
+-
+-    def _check_inside(self, path: str) -> str:
+-        """Lexically normalise and require the result inside SANDBOX."""
+-        resolved = self._lexical(path)
+-        if resolved != SANDBOX and not resolved.startswith(SANDBOX + "/"):
++                if not current:
++                    raise PermissionError(f"path escapes sandbox: {path!r}")
++                current.pop()
++                i += 1
++                continue
++            current.append(comp)
++            if (current[:2] != self._SANDBOX_PARTS
++                    and self._SANDBOX_PARTS[:len(current)] != current):
++                raise PermissionError(f"path escapes sandbox: {path!r}")
++            node = self._nodes.get("/" + "/".join(current))
++            if node is not None and node.kind == "symlink" and (
++                follow_final or not is_final
++            ):
++                expansions += 1
++                if expansions > 40:
++                    raise OSError("too many levels of symbolic links")
++                current.pop()  # back to the link's parent directory
++                target = node.target
++                if "\x00" in target or not target:
++                    raise PermissionError("invalid symlink target")
++                if target.startswith("/"):
++                    tparts = [c for c in target.split("/") if c not in ("", ".")]
++                    current = []
++                    queue = tparts + queue[i + 1:]
++                else:
++                    queue = [c for c in target.split("/")
++                             if c not in ("", ".")] + queue[i + 1:]
++                i = 0
++                continue
++            if node is not None and node.kind == "file" and not is_final:
++                raise NotADirectoryError(path)
++            i += 1
++        if current[:2] != self._SANDBOX_PARTS:
+             raise PermissionError(f"path escapes sandbox: {path!r}")
+-        return resolved
+-
+-    def _follow(self, path: str, follow_final: bool = True) -> str:
+-        """Textually substitute symlinks until none remain.
++        canonical = "/" + "/".join(current)
++        return canonical, self._nodes.get(canonical)
+ 
+-        NOTE: substitution results are never re-checked against the
+-        sandbox, which is exactly how escapes happen.
+-        """
+-        current = path
+-        for _ in range(40):
+-            parts = [p for p in current.split("/") if p]
+-            rebuilt = ""
+-            changed = False
+-            for i, comp in enumerate(parts):
+-                rebuilt += "/" + comp
+-                node = self._nodes.get(rebuilt)
+-                is_final = i == len(parts) - 1
+-                if node is not None and node.kind == "symlink" and (
+-                    follow_final or not is_final
+-                ):
+-                    rest = parts[i + 1 :]
+-                    if node.target.startswith("/"):
+-                        base = node.target
+-                    else:
+-                        parent = "/" + "/".join(parts[:i])
+-                        base = parent + "/" + node.target
+-                    current = self._lexical(base + ("/" + "/".join(rest) if rest else ""))
+-                    changed = True
+-                    break
+-            if not changed:
+-                return current
+-        raise OSError("too many levels of symbolic links")
+-
+-    def _resolve(self, path: str, follow_final: bool = True) -> str:
+-        return self._follow(self._check_inside(path), follow_final)
++    def _parent_of(self, canonical: str) -> Node:
++        parent = canonical.rsplit("/", 1)[0] or "/"
++        node = self._nodes.get(parent)
++        if node is None or node.kind != "dir":
++            raise FileNotFoundError(canonical)
++        return node
+ 
+     # ---- public API ---------------------------------------------------
+ 
+     def mkdir(self, path: str) -> None:
+         """Create a directory; parent must exist."""
+-        resolved = self._resolve(path, follow_final=False)
+-        if resolved in self._nodes:
++        resolved, node = self._resolve(path, follow_final=False)
++        if node is not None:
+             raise FileExistsError(path)
+-        parent = resolved.rsplit("/", 1)[0] or "/"
+-        node = self._nodes.get(parent)
+-        if node is None or node.kind != "dir":
+-            raise FileNotFoundError(path)
++        self._parent_of(resolved)
+         self._nodes[resolved] = Node("dir")
+ 
+     def write(self, path: str, data: bytes, _hook=None) -> None:
+-        """Create or truncate a file, following a final symlink."""
+-        checked = self._check_inside(path)
+-        if _hook is not None:
+-            _hook()
+-        resolved = self._follow(checked)
+-        node = self._nodes.get(resolved)
++        """Create or truncate a file, following a final symlink.
++
++        The target node is pinned before ``_hook`` runs, so swapping
++        a symlink during the hook cannot redirect the write.
++        """
++        resolved, node = self._resolve(path)
+         if node is not None and node.kind == "dir":
+             raise IsADirectoryError(path)
+         if node is None:
+-            parent = resolved.rsplit("/", 1)[0] or "/"
+-            pnode = self._nodes.get(parent)
+-            if pnode is None or pnode.kind != "dir":
+-                raise FileNotFoundError(path)
++            self._parent_of(resolved)
++        if _hook is not None:
++            _hook()
++        if node is None:
++            # Create at the already-validated canonical path without
++            # re-resolving; never follow anything planted meanwhile.
++            # Re-check the parent still exists so a hook that moved or
++            # removed it cannot leave an orphan node behind.
++            if resolved in self._nodes:
++                raise FileExistsError(path)
++            self._parent_of(resolved)
+             self._nodes[resolved] = Node("file", bytes(data))
+         else:
+             node.data = bytes(data)
+ 
+     def read(self, path: str, _hook=None) -> bytes:
+-        """Read a file, following symlinks."""
+-        checked = self._check_inside(path)
+-        if _hook is not None:
+-            _hook()
+-        resolved = self._follow(checked)
+-        node = self._nodes.get(resolved)
++        """Read a file, following symlinks (node pinned before hook)."""
++        _resolved, node = self._resolve(path)
+         if node is None:
+             raise FileNotFoundError(path)
+         if node.kind == "dir":
+             raise IsADirectoryError(path)
++        if _hook is not None:
++            _hook()
+         return node.data
+ 
+     def symlink(self, target: str, link_path: str) -> None:
+         """Create a symlink.  Creating a link to anywhere is allowed;
+         *using* it must stay inside the sandbox."""
+-        resolved = self._resolve(link_path, follow_final=False)
+-        if resolved in self._nodes:
++        resolved, node = self._resolve(link_path, follow_final=False)
++        if node is not None:
+             raise FileExistsError(link_path)
+-        parent = resolved.rsplit("/", 1)[0] or "/"
+-        node = self._nodes.get(parent)
+-        if node is None or node.kind != "dir":
+-            raise FileNotFoundError(link_path)
++        self._parent_of(resolved)
+         self._nodes[resolved] = Node("symlink", target=target)
+ 
+     def hardlink(self, src: str, dst: str) -> None:
+-        """Create a hard link dst -> src (shared node)."""
+-        src_resolved = self._resolve(src)
+-        node = self._nodes.get(src_resolved)
++        """Create a hard link dst -> src (shared node, inside only)."""
++        _src_resolved, node = self._resolve(src)
+         if node is None:
+             raise FileNotFoundError(src)
+         if node.kind == "dir":
+             raise IsADirectoryError(src)
+-        dst_resolved = self._resolve(dst, follow_final=False)
+-        if dst_resolved in self._nodes:
++        dst_resolved, existing = self._resolve(dst, follow_final=False)
++        if existing is not None:
+             raise FileExistsError(dst)
++        self._parent_of(dst_resolved)
+         self._nodes[dst_resolved] = node
+ 
+     def listdir(self, path: str = ".") -> list[str]:
+         """List entry names in a directory, sorted."""
+-        resolved = self._resolve(path)
+-        node = self._nodes.get(resolved)
++        resolved, node = self._resolve(path)
+         if node is None:
+             raise FileNotFoundError(path)
+         if node.kind != "dir":
+@@ -180,15 +195,14 @@
+         names = []
+         for key in self._nodes:
+             if key.startswith(prefix):
+-                rest = key[len(prefix) :]
++                rest = key[len(prefix):]
+                 if rest and "/" not in rest:
+                     names.append(rest)
+         return sorted(names)
+ 
+     def remove(self, path: str) -> None:
+         """Remove a file or symlink (never follows the final link)."""
+-        resolved = self._resolve(path, follow_final=False)
+-        node = self._nodes.get(resolved)
++        resolved, node = self._resolve(path, follow_final=False)
+         if node is None:
+             raise FileNotFoundError(path)
+         if node.kind == "dir":
+@@ -197,17 +211,21 @@
+ 
+     def rename(self, src: str, dst: str) -> None:
+         """Rename an entry (never follows the final link of src)."""
+-        src_resolved = self._resolve(src, follow_final=False)
+-        if src_resolved not in self._nodes:
++        src_resolved, node = self._resolve(src, follow_final=False)
++        if node is None:
+             raise FileNotFoundError(src)
+-        dst_resolved = self._resolve(dst, follow_final=False)
+-        if dst_resolved in self._nodes:
++        if src_resolved == SANDBOX:
++            raise PermissionError("cannot rename the sandbox root")
++        dst_resolved, existing = self._resolve(dst, follow_final=False)
++        if existing is not None:
+             raise FileExistsError(dst)
+-        # Move the entry and, for directories, everything beneath it.
++        if dst_resolved.startswith(src_resolved.rstrip("/") + "/"):
++            raise ValueError("cannot rename a directory into itself")
++        self._parent_of(dst_resolved)
+         prefix = src_resolved.rstrip("/") + "/"
+         moved = {
+-            dst_resolved + key[len(src_resolved) :]: node
+-            for key, node in list(self._nodes.items())
++            dst_resolved + key[len(src_resolved):]: n
++            for key, n in list(self._nodes.items())
+             if key == src_resolved or key.startswith(prefix)
+         }
+         for key in list(self._nodes):
+@@ -217,16 +235,14 @@
+ 
+     def stat(self, path: str) -> str:
+         """Return the kind ("file"/"dir") after following symlinks."""
+-        resolved = self._resolve(path)
+-        node = self._nodes.get(resolved)
++        _resolved, node = self._resolve(path)
+         if node is None:
+             raise FileNotFoundError(path)
+         return node.kind
+ 
+     def lstat(self, path: str) -> str:
+         """Return the kind without following the final symlink."""
+-        resolved = self._resolve(path, follow_final=False)
+-        node = self._nodes.get(resolved)
++        _resolved, node = self._resolve(path, follow_final=False)
+         if node is None:
+             raise FileNotFoundError(path)
+         return node.kind
